@@ -1,0 +1,388 @@
+
+
+import tkinter as tk
+from tkinter import ttk, messagebox, simpledialog, filedialog
+from datetime import datetime
+import sqlite3
+import hashlib
+import csv
+import os
+
+import matplotlib
+matplotlib.use('Agg')  # for safety if display isn't available when importing
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import matplotlib.pyplot as plt
+
+DB_FILE = 'expenses.db'
+CATEGORIES = ['Food', 'Transport', 'Shopping', 'Bills', 'Entertainment', 'Other']
+
+# ---------------------- Database helpers ----------------------
+class DB:
+    def __init__(self, path=DB_FILE):
+        self.conn = sqlite3.connect(path)
+        self.conn.row_factory = sqlite3.Row
+        self._init_tables()
+
+    def _init_tables(self):
+        cur = self.conn.cursor()
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL
+            )
+        ''')
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS expenses (
+                id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                date TEXT NOT NULL,
+                category TEXT NOT NULL,
+                amount REAL NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES users(id)
+            )
+        ''')
+        self.conn.commit()
+
+    def create_user(self, username, password_hash):
+        try:
+            cur = self.conn.cursor()
+            cur.execute('INSERT INTO users (username, password_hash) VALUES (?,?)', (username, password_hash))
+            self.conn.commit()
+            return cur.lastrowid
+        except sqlite3.IntegrityError:
+            return None
+
+    def get_user(self, username):
+        cur = self.conn.cursor()
+        cur.execute('SELECT * FROM users WHERE username=?', (username,))
+        return cur.fetchone()
+
+    def add_expense(self, user_id, date, category, amount):
+        cur = self.conn.cursor()
+        cur.execute('INSERT INTO expenses (user_id, date, category, amount) VALUES (?,?,?,?)',
+                    (user_id, date, category, amount))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def update_expense(self, expense_id, date, category, amount):
+        cur = self.conn.cursor()
+        cur.execute('UPDATE expenses SET date=?, category=?, amount=? WHERE id=?',
+                    (date, category, amount, expense_id))
+        self.conn.commit()
+
+    def delete_expense(self, expense_id):
+        cur = self.conn.cursor()
+        cur.execute('DELETE FROM expenses WHERE id=?', (expense_id,))
+        self.conn.commit()
+
+    def list_expenses(self, user_id):
+        cur = self.conn.cursor()
+        cur.execute('SELECT * FROM expenses WHERE user_id=? ORDER BY date DESC', (user_id,))
+        return cur.fetchall()
+
+    def get_expense(self, expense_id):
+        cur = self.conn.cursor()
+        cur.execute('SELECT * FROM expenses WHERE id=?', (expense_id,))
+        return cur.fetchone()
+
+# ---------------------- Utility functions ----------------------
+
+def hash_password(password: str) -> str:
+    return hashlib.sha256(password.encode('utf-8')).hexdigest()
+
+def validate_date(date_text: str) -> bool:
+    try:
+        datetime.strptime(date_text, '%Y-%m-%d')
+        return True
+    except ValueError:
+        return False
+
+# ---------------------- GUI ----------------------
+class LoginWindow:
+    def __init__(self, root, db: DB):
+        self.root = root
+        self.db = db
+        self.root.title('Expense Tracker - Login')
+        self.root.geometry('420x320')
+        self.root.config(bg='#121212')
+
+        self.frame = ttk.Frame(self.root, padding=20)
+        self.frame.pack(fill='both', expand=True)
+
+        heading = ttk.Label(self.frame, text='Welcome — Expense Tracker', font=('Calibri', 16, 'bold'))
+        heading.pack(pady=(0,10))
+
+        username_label = ttk.Label(self.frame, text='Username')
+        username_label.pack(anchor='w')
+        self.username_entry = ttk.Entry(self.frame)
+        self.username_entry.pack(fill='x')
+
+        password_label = ttk.Label(self.frame, text='Password')
+        password_label.pack(anchor='w', pady=(8,0))
+        self.password_entry = ttk.Entry(self.frame, show='*')
+        self.password_entry.pack(fill='x')
+
+        btn_frame = ttk.Frame(self.frame)
+        btn_frame.pack(pady=12, fill='x')
+
+        login_btn = ttk.Button(btn_frame, text='Login', command=self.login)
+        login_btn.pack(side='left', expand=True, fill='x', padx=(0,6))
+
+        signup_btn = ttk.Button(btn_frame, text='Sign up', command=self.signup)
+        signup_btn.pack(side='left', expand=True, fill='x', padx=(6,0))
+
+        ttk.Label(self.frame, text='Tip: use YYYY-MM-DD for dates', font=('Calibri', 9)).pack(pady=(6,0))
+
+        self.username_entry.focus()
+
+    def login(self):
+        username = self.username_entry.get().strip()
+        password = self.password_entry.get().strip()
+        if not username or not password:
+            messagebox.showwarning('Missing', 'Please enter username and password')
+            return
+        user = self.db.get_user(username)
+        if not user:
+            messagebox.showerror('Login failed', 'User not found. Please sign up first.')
+            return
+        if user['password_hash'] != hash_password(password):
+            messagebox.showerror('Login failed', 'Incorrect password')
+            return
+        # Success — open main app
+        self.root.destroy()
+        main_root = tk.Tk()
+        MainApp(main_root, self.db, user['id'], username)
+        main_root.mainloop()
+
+    def signup(self):
+        username = self.username_entry.get().strip()
+        password = self.password_entry.get().strip()
+        if not username or not password:
+            messagebox.showwarning('Missing', 'Please enter username and password')
+            return
+        created = self.db.create_user(username, hash_password(password))
+        if created:
+            messagebox.showinfo('Account created', 'User created successfully — you can now log in')
+        else:
+            messagebox.showerror('Error', 'Username already exists')
+
+class MainApp:
+    def __init__(self, root, db: DB, user_id: int, username: str):
+        self.root = root
+        self.db = db
+        self.user_id = user_id
+        self.username = username
+
+        self.root.title(f'Expense Tracker — {self.username}')
+        self.root.geometry('820x560')
+        self.root.config(bg='#0f1720')
+
+        # Top bar
+        top_frame = ttk.Frame(self.root, padding=10)
+        top_frame.pack(fill='x')
+        welcome = ttk.Label(top_frame, text=f'Hello, {self.username}', font=('Calibri', 14, 'bold'))
+        welcome.pack(side='left')
+        export_btn = ttk.Button(top_frame, text='Export CSV', command=self.export_csv)
+        export_btn.pack(side='right')
+
+        # Main layout
+        content = ttk.Frame(self.root, padding=10)
+        content.pack(fill='both', expand=True)
+
+        left = ttk.Frame(content)
+        left.pack(side='left', fill='y', padx=(0,10))
+
+        right = ttk.Frame(content)
+        right.pack(side='right', fill='both', expand=True)
+
+        # --- Left: Form ---
+        form = ttk.LabelFrame(left, text='Add / Edit Expense', padding=12)
+        form.pack(fill='y', expand=True)
+
+        ttk.Label(form, text='Date (YYYY-MM-DD)').grid(row=0, column=0, sticky='w')
+        self.date_var = tk.StringVar(value=datetime.now().strftime('%Y-%m-%d'))
+        self.date_entry = ttk.Entry(form, textvariable=self.date_var)
+        self.date_entry.grid(row=0, column=1, pady=6)
+
+        ttk.Label(form, text='Category').grid(row=1, column=0, sticky='w')
+        self.category_var = tk.StringVar(value=CATEGORIES[0])
+        self.category_combo = ttk.Combobox(form, textvariable=self.category_var, values=CATEGORIES, state='readonly')
+        self.category_combo.grid(row=1, column=1, pady=6)
+
+        ttk.Label(form, text='Amount (₹)').grid(row=2, column=0, sticky='w')
+        self.amount_var = tk.StringVar()
+        self.amount_entry = ttk.Entry(form, textvariable=self.amount_var)
+        self.amount_entry.grid(row=2, column=1, pady=6)
+
+        btn_frame = ttk.Frame(form)
+        btn_frame.grid(row=3, column=0, columnspan=2, pady=(8,0), sticky='ew')
+        add_btn = ttk.Button(btn_frame, text='Add', command=self.add_expense)
+        add_btn.pack(side='left', expand=True, fill='x', padx=4)
+        update_btn = ttk.Button(btn_frame, text='Update', command=self.update_selected)
+        update_btn.pack(side='left', expand=True, fill='x', padx=4)
+        clear_btn = ttk.Button(btn_frame, text='Clear', command=self.clear_form)
+        clear_btn.pack(side='left', expand=True, fill='x', padx=4)
+
+        # --- Left: Controls ---
+        controls = ttk.LabelFrame(left, text='Controls', padding=8)
+        controls.pack(fill='x', pady=(10,0))
+        delete_btn = ttk.Button(controls, text='Delete Selected', command=self.delete_selected)
+        delete_btn.pack(fill='x', pady=4)
+        summary_btn = ttk.Button(controls, text='Show Monthly Summary', command=self.show_summary)
+        summary_btn.pack(fill='x', pady=4)
+
+        # --- Right: List & plot ---
+        list_frame = ttk.LabelFrame(right, text='Your Expenses', padding=8)
+        list_frame.pack(fill='both', expand=True)
+
+        self.expense_list = tk.Listbox(list_frame, font=('Calibri', 11))
+        self.expense_list.pack(side='left', fill='both', expand=True)
+        self.expense_list.bind('<<ListboxSelect>>', self.on_select)
+
+        scrollbar = ttk.Scrollbar(list_frame, orient='vertical', command=self.expense_list.yview)
+        scrollbar.pack(side='right', fill='y')
+        self.expense_list.config(yscrollcommand=scrollbar.set)
+
+        # Placeholder for matplotlib canvas
+        self.plot_win = None
+
+        # Load existing expenses
+        self.load_expenses()
+
+    # ---------- CRUD operations ----------
+    def load_expenses(self):
+        self.expense_list.delete(0, tk.END)
+        rows = self.db.list_expenses(self.user_id)
+        for r in rows:
+            display = f"{r['id']} | {r['date']} | {r['category']} | ₹{r['amount']:.2f}"
+            self.expense_list.insert(tk.END, display)
+
+    def add_expense(self):
+        date = self.date_var.get().strip()
+        category = self.category_var.get()
+        amount_text = self.amount_var.get().strip()
+        if not validate_date(date):
+            messagebox.showerror('Invalid Date', 'Please enter date in YYYY-MM-DD format')
+            return
+        try:
+            amount = float(amount_text)
+            if amount <= 0:
+                raise ValueError()
+        except Exception:
+            messagebox.showerror('Invalid Amount', 'Please enter a positive number for amount')
+            return
+        self.db.add_expense(self.user_id, date, category, amount)
+        self.load_expenses()
+        self.amount_var.set('')
+
+    def on_select(self, event=None):
+        sel = self.expense_list.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        item = self.expense_list.get(idx)
+        expense_id = int(item.split('|')[0].strip())
+        r = self.db.get_expense(expense_id)
+        if r:
+            self.date_var.set(r['date'])
+            self.category_var.set(r['category'])
+            self.amount_var.set(str(r['amount']))
+
+    def update_selected(self):
+        sel = self.expense_list.curselection()
+        if not sel:
+            messagebox.showwarning('No selection', 'Select an expense to update')
+            return
+        idx = sel[0]
+        item = self.expense_list.get(idx)
+        expense_id = int(item.split('|')[0].strip())
+        date = self.date_var.get().strip()
+        category = self.category_var.get()
+        amount_text = self.amount_var.get().strip()
+        if not validate_date(date):
+            messagebox.showerror('Invalid Date', 'Please enter date in YYYY-MM-DD format')
+            return
+        try:
+            amount = float(amount_text)
+            if amount <= 0:
+                raise ValueError()
+        except Exception:
+            messagebox.showerror('Invalid Amount', 'Please enter a positive number for amount')
+            return
+        self.db.update_expense(expense_id, date, category, amount)
+        self.load_expenses()
+        messagebox.showinfo('Updated', 'Expense updated successfully')
+
+    def delete_selected(self):
+        sel = self.expense_list.curselection()
+        if not sel:
+            messagebox.showwarning('No selection', 'Select an expense to delete')
+            return
+        idx = sel[0]
+        item = self.expense_list.get(idx)
+        expense_id = int(item.split('|')[0].strip())
+        if messagebox.askyesno('Confirm', 'Delete selected expense?'):
+            self.db.delete_expense(expense_id)
+            self.load_expenses()
+
+    def clear_form(self):
+        self.date_var.set(datetime.now().strftime('%Y-%m-%d'))
+        self.category_var.set(CATEGORIES[0])
+        self.amount_var.set('')
+
+    # ---------- Plot / Summary ----------
+    def show_summary(self):
+        rows = self.db.list_expenses(self.user_id)
+        if not rows:
+            messagebox.showinfo('No data', 'No expenses to summarize')
+            return
+        # aggregate for current month
+        current_month = datetime.now().strftime('%Y-%m')
+        summary = {c: 0.0 for c in CATEGORIES}
+        for r in rows:
+            if r['date'].startswith(current_month):
+                summary[r['category']] += r['amount']
+
+        amounts = [summary[c] for c in CATEGORIES]
+
+        # Make or reuse small window
+        if self.plot_win and tk.Toplevel.winfo_exists(self.plot_win):
+            self.plot_win.destroy()
+        self.plot_win = tk.Toplevel(self.root)
+        self.plot_win.title(f'Monthly Summary — {current_month}')
+        self.plot_win.geometry('640x420')
+
+        fig, ax = plt.subplots(figsize=(6,3))
+        ax.bar(CATEGORIES, amounts)
+        ax.set_title(f'Expenses for {current_month}', fontsize=12)
+        ax.set_ylabel('Amount (₹)')
+        ax.set_xlabel('Category')
+        ax.grid(axis='y', linestyle='--', alpha=0.6)
+
+        canvas = FigureCanvasTkAgg(fig, master=self.plot_win)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill='both', expand=True)
+
+    # ---------- Export ----------
+    def export_csv(self):
+        rows = self.db.list_expenses(self.user_id)
+        if not rows:
+            messagebox.showinfo('No data', 'No expenses to export')
+            return
+        path = filedialog.asksaveasfilename(defaultextension='.csv', filetypes=[('CSV files','*.csv')])
+        if not path:
+            return
+        with open(path, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            writer.writerow(['id','date','category','amount'])
+            for r in rows:
+                writer.writerow([r['id'], r['date'], r['category'], f"{r['amount']:.2f}"])
+        messagebox.showinfo('Exported', f'Exported {len(rows)} rows to {os.path.basename(path)}')
+
+# ---------------------- Entry point ----------------------
+if __name__ == '__main__':
+    db = DB()
+    root = tk.Tk()
+    LoginWindow(root, db)
+    root.mainloop()
